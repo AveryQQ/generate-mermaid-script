@@ -1,3 +1,4 @@
+import pyshark
 import json
 import sys
 import re
@@ -56,28 +57,36 @@ def handle_ir_skey_msg(data):
         info["tag_name"] = tag_name
 
     skey_values = []
-
+    skey_data = parsed_value.get("skeydata", {})
+    # 单 SKEY
+    if skey_data:
+        skey = skey_data.get("skey")
+        skey_grp = skey_data.get("skeyGroupId")
+        instance = skey_data.get("instance", "")
+        incarnation = skey_data.get("incarnation", "")
+        if skey:
+            skey_values.append(f"skey: {skey}")
+            if skey_grp:
+                skey_values[-1] += f"(group: {skey_grp})"
+            if instance:
+                skey_values.append(f"instance: {instance} ")
+            if incarnation:
+                skey_values[-1] += f"incarnation: {incarnation}"
     # 多 SKEY
-    if tag_name in ("IR_SKEY_TAKEOVR", "IR_SKEY_BULK_DELETE"):
+    else:
         for item in parsed_value.get("skeyList", []):
             skey = item.get("skey")
             skey_grp = item.get("skeyGroupId")
+            instance = item.get("instance", "")
+            incarnation = item.get("incarnation", "")
             if skey:
-                if skey_grp:
-                    skey_values.append(f"skey: {skey} (group: {skey_grp})")
-                else:
-                    skey_values.append(f"skey: {skey}")
-
-    # 单 SKEY
-    else:
-        skey_data = parsed_value.get("skeydata", {})
-        skey = skey_data.get("skey")
-        skey_grp = skey_data.get("skeyGroupId")
-        if skey:
-            if skey_grp:
-                skey_values.append(f"skey: {skey} (group: {skey_grp})")
-            else:
                 skey_values.append(f"skey: {skey}")
+                if skey_grp:
+                    skey_values[-1] += f"(group: {skey_grp})"
+                if instance:
+                    skey_values.append(f"instance: {instance} ")
+                if incarnation:
+                    skey_values[-1] += f"incarnation: {incarnation}"
 
     if skey_values:
         info["skey_list"] = skey_values
@@ -169,7 +178,71 @@ def extract_info_from_one_block(block, idx=None):
         print(f"[WARN-{idx}] Failed to parse block: {e}")
         return None
 
+def extract_sip_packets(pcap_file):
+    cap = pyshark.FileCapture(
+        pcap_file,
+        display_filter="sip",
+        keep_packets=False
+    )
 
+    sip_flows = []
+    for pkt in cap:
+        # print(pkt)
+        try:
+            src = pkt.ip.src
+            dst = pkt.ip.dst
+            logging.info(f"analysis: {src} -- {dst} ")
+            parts = src.split(".")
+            # skip records not in format x.x.1.x
+            if len(parts) == 4 and parts[2] != "1":
+                logging.info(f"skip: {src} -- {dst} ")
+                continue
+
+            epoch = float(pkt.frame_info.time_epoch)
+            dt = datetime.fromtimestamp(epoch)
+            time_str = dt.strftime("%Y-%m-%d %H:%M:%S.%f")
+            logging.info(f"{epoch}")
+            logging.info(f"time_str: {time_str}")
+
+            if hasattr(pkt.sip, 'request_line'):
+                msg = pkt.sip.request_line
+            elif hasattr(pkt.sip, 'status_line'):
+                cseq = pkt.sip.get_field_by_showname("CSeq")
+                parts = cseq.split()
+                msg = f"{pkt.sip.status_line} ({parts[1]})"
+            else:
+                msg = "SIP message"
+            logging.info(f"msg: {msg}")
+            msg = sanitize_mermaid_text(msg)
+            logging.info(f"msg: {msg}")
+            info = {
+                "timestamp": time_str,
+                "src_ip": src,
+                "dst_ip": dst,
+                "msg_info": msg
+            }
+            sip_flows.append(info)
+        except Exception:
+        #     print(f"[WARN] error in anaylysis {pkt.ip.src} -- {pkt.sip.request_line}")
+            continue
+    cap.close()
+
+    # sort by time
+    sip_flows.sort(key=lambda x: x["timestamp"])
+    return sip_flows
+
+def sanitize_mermaid_text(text: str) -> str:
+    if text is None:
+        return ""
+    s = str(text)
+    # only characters before the first semicolon
+    if ";" in s:
+        s = s.split(";", 1)[0]
+
+    # replace " to ' for Mermaid compatibility"
+    s = s.replace('"', "'")
+
+    return s
 
 def build_vm_ip_mapping(log_dir):
     """扫描日志目录，返回 vm_ip -> prefix(aaa) 的映射字典"""
@@ -210,6 +283,7 @@ def generate_mermaid(events):
         participants.add(ev["dst_ip"])
 
     mermaid = [
+        '```mermaid',
         '%%{init: {"themeCSS": ".messageText {text-align: left;}"} }%%',
         "sequenceDiagram"
     ]
@@ -226,6 +300,8 @@ def generate_mermaid(events):
 
         logging.info(f"[TRACE] Added event {i}: {ev['src_ip']} -> {ev['dst_ip']} : {ev['msg_info']}")
 
+    mermaid.append("```")
+
     return "\n".join(mermaid)
 
 
@@ -237,17 +313,22 @@ def main():
     all_events = []
     
     for filename in sys.argv[1:]:
-        logging.info(f"\n[INFO] Reading {filename} ...")
-        with open(filename, "r", encoding="utf-8") as f:
-            text = f.read()
+        print(f"\n[INFO] Reading {filename} ...")
+        ext = os.path.splitext(filename)[1].lower()
+        if ext in ['.pcap', '.pcapng']:
+            sip_flows = extract_sip_packets(filename)
+            all_events.extend(sip_flows)
+        elif ext == '.json':
+            with open(filename, "r", encoding="utf-8") as f:
+                text = f.read()
 
-        blocks = split_json_blocks(text)
-        for idx, block in enumerate(blocks, start=1):
-            info = extract_info_from_one_block(block, idx)
-            if info:
-                all_events.append(info)
+            blocks = split_json_blocks(text)
+            for idx, block in enumerate(blocks, start=1):
+                info = extract_info_from_one_block(block, idx)
+                if info:
+                    all_events.append(info)
 
-    logging.info(f"\n[INFO] Total valid events: {len(all_events)}")
+    print(f"\n[INFO] Total valid events: {len(all_events)}")
 
     if not all_events:
         print("[WARN] No valid events found, nothing to generate.")
@@ -256,7 +337,7 @@ def main():
     all_events.sort(key=lambda x: x["timestamp"])
     mermaid_script = generate_mermaid(all_events)
 
-    output_file = "callflow.mmd"
+    output_file = "callflow.md"
     with open(output_file, "w", encoding="utf-8") as out:
         out.write(mermaid_script)
 
